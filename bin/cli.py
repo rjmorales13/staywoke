@@ -207,7 +207,12 @@ def cmd_hook_acquire(args, send_request: Deps = None) -> int:
         if isinstance(session_id, str) and session_id:
             ns = argparse.Namespace(session_key=session_id, tool=tool, reason=reason)
             _, exit_code = cmd_acquire(ns, send_request=_hook_send_request(send_request))
-            if exit_code == shared.EXIT_DAEMON_NOT_RUNNING:
+            if exit_code == shared.EXIT_OK:
+                # A reachable daemon means nobody wants it stopped any more
+                # (reboot, manual launchctl load, failed unload): drop a stale
+                # daemon-stop marker so self-heal works again.
+                (shared.state_dir() / STOPPED_MARKER_NAME).unlink(missing_ok=True)
+            elif exit_code == shared.EXIT_DAEMON_NOT_RUNNING:
                 # Self-heal: a dead daemon (e.g. a LaunchAgent left pointing at a
                 # path `brew upgrade` removed) would otherwise fail silently and
                 # let the Mac sleep mid-run. Start it for the NEXT prompt; never

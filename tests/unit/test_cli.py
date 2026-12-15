@@ -968,3 +968,17 @@ def test_stable_brew_path_uses_the_last_cellar_component(tmp_path):
     (prefix / "opt").mkdir()
     (prefix / "opt" / "staywoke").symlink_to(prefix / "Cellar" / "staywoke" / "1.0.7")
     assert cli._stable_brew_path(cellar_bin / "staywoke") == prefix / "opt" / "staywoke" / "bin" / "staywoke"
+
+
+def test_successful_acquire_clears_a_stale_stopped_marker(monkeypatch):
+    marker = shared.state_dir() / cli.STOPPED_MARKER_NAME
+    marker.parent.mkdir(parents=True, exist_ok=True)
+    marker.touch()
+
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1", "prompt": "hi"}))
+    cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire"), send_request=lambda s, p: {"ok": True})
+    assert not marker.exists()
+
+    # Daemon later dies (e.g. a brew upgrade): self-heal must work again.
+    _hook_once(monkeypatch)
+    assert len(cli._spawn_calls) == 1
