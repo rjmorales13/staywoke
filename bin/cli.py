@@ -172,6 +172,29 @@ def _hook_send_request(send_request: Deps) -> Callable:
     return send_request or (lambda path, payload: ipc.send_request(path, payload, timeout=3.0))
 
 
+HEAL_STAMP_NAME = "daemon-heal.stamp"
+STOPPED_MARKER_NAME = "daemon-stopped-by-user"
+HEAL_COOLDOWN_SECONDS = 60
+
+
+def _should_self_heal(now: Callable = time.time) -> bool:
+    """True when the hook may start a dead daemon: the user did not stop it on
+    purpose, and no start was attempted within the cooldown. Claims the cooldown
+    slot atomically-enough by touching the stamp before returning True."""
+    state = shared.state_dir()
+    if (state / STOPPED_MARKER_NAME).exists():
+        return False
+    stamp = state / HEAL_STAMP_NAME
+    try:
+        if now() - stamp.stat().st_mtime < HEAL_COOLDOWN_SECONDS:
+            return False
+    except FileNotFoundError:
+        pass
+    state.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    return True
+
+
 def cmd_hook_acquire(args, send_request: Deps = None) -> int:
     """Acquire the session for an active turn and exit silently."""
     tool = getattr(args, "tool", "claude")
@@ -183,10 +206,42 @@ def cmd_hook_acquire(args, send_request: Deps = None) -> int:
         reason = "codex turn" if tool == "codex" else (data.get("prompt") or "")[:80]
         if isinstance(session_id, str) and session_id:
             ns = argparse.Namespace(session_key=session_id, tool=tool, reason=reason)
-            cmd_acquire(ns, send_request=_hook_send_request(send_request))
+            _, exit_code = cmd_acquire(ns, send_request=_hook_send_request(send_request))
+            if exit_code == shared.EXIT_OK:
+                # A reachable daemon means nobody wants it stopped any more
+                # (reboot, manual launchctl load, failed unload): drop a stale
+                # daemon-stop marker so self-heal works again.
+                (shared.state_dir() / STOPPED_MARKER_NAME).unlink(missing_ok=True)
+            elif exit_code == shared.EXIT_DAEMON_NOT_RUNNING:
+                # Self-heal: a dead daemon (e.g. a LaunchAgent left pointing at a
+                # path `brew upgrade` removed) would otherwise fail silently and
+                # let the Mac sleep mid-run. Start it for the NEXT prompt; never
+                # block or fail this one.
+                if _should_self_heal():
+                    _spawn_daemon_start()
     except Exception:
         pass
     return shared.EXIT_OK
+
+
+def _spawn_daemon_start() -> None:
+    """Run `staywoke daemon-start` detached so the hook returns immediately."""
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "daemon-start"]
+    else:
+        command = [sys.executable, str(Path(__file__).resolve()), "daemon-start"]
+    # A PyInstaller onefile child that inherits the parent's bootloader
+    # environment reuses the parent's _MEI temp dir, which is deleted the moment
+    # this hook exits. Reset it so the child unpacks its own copy.
+    env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+    subprocess.Popen(
+        command,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def cmd_hook_release(args, send_request: Deps = None) -> int:
@@ -318,14 +373,31 @@ def cmd_uninstall_hooks(args, agent_modules: Optional[dict] = None) -> tuple[dic
 # --- daemon lifecycle (LaunchAgent, runs as the current user) ---
 
 
+def _stable_brew_path(path: Path) -> Path:
+    """Map `<prefix>/Cellar/<formula>/<version>/<rest>` to the version-independent
+    `<prefix>/opt/<formula>/<rest>` that Homebrew repoints on every upgrade.
+    Returns `path` unchanged when it is not under a Cellar, or the opt link is
+    missing, so the result is always a path that exists if `path` did."""
+    parts = path.parts
+    if "Cellar" not in parts:
+        return path
+    cellar_index = len(parts) - 1 - parts[::-1].index("Cellar")
+    # Needs Cellar/<formula>/<version>/<at least one more component>.
+    if len(parts) < cellar_index + 4:
+        return path
+    candidate = Path(*parts[:cellar_index]) / "opt" / parts[cellar_index + 1] / Path(*parts[cellar_index + 3:])
+    return candidate if candidate.exists() else path
+
+
 def _daemon_launch_config() -> tuple[list[str], str]:
     """Compute the daemon's ProgramArguments + WorkingDirectory from where THIS
     binary is actually running right now. Recomputed on every start so a moved
     install (e.g. after `brew upgrade` relocates the versioned Cellar path) is
     reflected instead of trusting a plist written by a prior version."""
     if getattr(sys, "frozen", False):
-        # Running as a compiled binary
-        cli_dir = Path(sys.executable).parent
+        # Running as a compiled binary. Use the version-independent Homebrew
+        # path so the plist keeps working after `brew upgrade`/`cleanup`.
+        cli_dir = _stable_brew_path(Path(sys.executable)).parent
         daemon_bin = cli_dir / "com.rjmorales.6ix9ine.daemon"
         if not daemon_bin.exists():
             import shutil
@@ -402,6 +474,7 @@ def cmd_daemon_start(run: Deps = None, send_request: Deps = None, sleep: Deps = 
     current_plist = _read_plist_text()
 
     shared.state_dir().mkdir(parents=True, exist_ok=True)
+    (shared.state_dir() / STOPPED_MARKER_NAME).unlink(missing_ok=True)
     shared.DAEMON_PLIST_PATH.parent.mkdir(parents=True, exist_ok=True)
 
     # Staleness fix: (re)generate the plist whenever what's on disk differs from
@@ -458,6 +531,11 @@ def cmd_daemon_stop(run: Deps = None, send_request: Deps = None, sleep: Deps = N
     run = run or subprocess.run
     send_request = send_request or ipc.send_request
     sleep = sleep or time.sleep
+
+    # Record that the user stopped the daemon on purpose, so the hook self-heal
+    # does not undo it on the next prompt. daemon-start clears this.
+    shared.state_dir().mkdir(parents=True, exist_ok=True)
+    (shared.state_dir() / STOPPED_MARKER_NAME).touch()
 
     result = run(
         ["launchctl", "unload", str(shared.DAEMON_PLIST_PATH)],

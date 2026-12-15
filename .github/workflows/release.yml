@@ -32,7 +32,7 @@ jobs:
       - name: Install build dependencies
         run: |
           python -m venv .venv313
-          .venv313/bin/python -m pip install pyinstaller -r requirements.txt
+          .venv313/bin/python -m pip install "pyinstaller>=6.9" -r requirements.txt
 
       - name: Build, package, and verify Stay Woke
         env:

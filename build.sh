@@ -41,7 +41,7 @@ if [[ "$PYTHON_BIN" != *".venv313"* ]]; then
     log "Creating virtual environment .venv313..."
     "$PYTHON_BIN" -m venv .venv313
     .venv313/bin/pip install --upgrade pip
-    .venv313/bin/pip install pyinstaller psutil textual
+    .venv313/bin/pip install "pyinstaller>=6.9" psutil textual
     PYTHON_BIN=".venv313/bin/python3"
 fi
 
