@@ -582,3 +582,30 @@ the steps below.
 - **An already-running session of the target tool will never pick up a hook installed after it
   started.** Hooks/plugins load at startup. Always test with a freshly started process, and note
   this caveat clearly when reporting a fix — the user's existing session(s) won't reflect it.
+
+## Case study 4: hooks firing, Mac still sleeps — daemon dead after `brew upgrade`
+
+### What was wrong
+
+Hooks were installed and firing, but `staywoke status` reported
+`daemon not running` and the Mac went to sleep during a long agent turn. The
+LaunchAgent plist hard-coded the versioned Cellar path
+(`/opt/homebrew/Cellar/staywoke/1.0.6/bin/...`). `brew upgrade` removed that
+directory, launchd exited with status 78 (`EX_CONFIG`), and because the hooks
+fail open, nothing reported the problem.
+
+### How it was found
+
+`launchctl print gui/$(id -u)/com.rjmorales.6ix9ine.daemon` showed
+`last exit code = 78: EX_CONFIG` and a `program =` path that no longer existed.
+
+### The fix
+
+- `daemon-start` now writes the version-independent `<prefix>/opt/staywoke/bin`
+  path, which Homebrew repoints on every upgrade, so the plist no longer goes
+  stale.
+- `hook-acquire` starts the daemon (detached, never blocking the prompt) when it
+  finds it unreachable. Installs still carrying an old plist self-heal on the
+  next prompt after upgrading.
+
+Manual recovery on an affected install: `staywoke daemon-start`.

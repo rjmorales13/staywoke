@@ -183,10 +183,31 @@ def cmd_hook_acquire(args, send_request: Deps = None) -> int:
         reason = "codex turn" if tool == "codex" else (data.get("prompt") or "")[:80]
         if isinstance(session_id, str) and session_id:
             ns = argparse.Namespace(session_key=session_id, tool=tool, reason=reason)
-            cmd_acquire(ns, send_request=_hook_send_request(send_request))
+            _, exit_code = cmd_acquire(ns, send_request=_hook_send_request(send_request))
+            if exit_code == shared.EXIT_DAEMON_NOT_RUNNING:
+                # Self-heal: a dead daemon (e.g. a LaunchAgent left pointing at a
+                # path `brew upgrade` removed) would otherwise fail silently and
+                # let the Mac sleep mid-run. Start it for the NEXT prompt; never
+                # block or fail this one.
+                _spawn_daemon_start()
     except Exception:
         pass
     return shared.EXIT_OK
+
+
+def _spawn_daemon_start() -> None:
+    """Run `staywoke daemon-start` detached so the hook returns immediately."""
+    if getattr(sys, "frozen", False):
+        command = [sys.executable, "daemon-start"]
+    else:
+        command = [sys.executable, str(Path(__file__).resolve()), "daemon-start"]
+    subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def cmd_hook_release(args, send_request: Deps = None) -> int:
@@ -318,14 +339,31 @@ def cmd_uninstall_hooks(args, agent_modules: Optional[dict] = None) -> tuple[dic
 # --- daemon lifecycle (LaunchAgent, runs as the current user) ---
 
 
+def _stable_brew_path(path: Path) -> Path:
+    """Map `<prefix>/Cellar/<formula>/<version>/<rest>` to the version-independent
+    `<prefix>/opt/<formula>/<rest>` that Homebrew repoints on every upgrade.
+    Returns `path` unchanged when it is not under a Cellar, or the opt link is
+    missing, so the result is always a path that exists if `path` did."""
+    parts = path.parts
+    if "Cellar" not in parts:
+        return path
+    cellar_index = parts.index("Cellar")
+    # Needs Cellar/<formula>/<version>/<at least one more component>.
+    if len(parts) < cellar_index + 4:
+        return path
+    candidate = Path(*parts[:cellar_index]) / "opt" / parts[cellar_index + 1] / Path(*parts[cellar_index + 3:])
+    return candidate if candidate.exists() else path
+
+
 def _daemon_launch_config() -> tuple[list[str], str]:
     """Compute the daemon's ProgramArguments + WorkingDirectory from where THIS
     binary is actually running right now. Recomputed on every start so a moved
     install (e.g. after `brew upgrade` relocates the versioned Cellar path) is
     reflected instead of trusting a plist written by a prior version."""
     if getattr(sys, "frozen", False):
-        # Running as a compiled binary
-        cli_dir = Path(sys.executable).parent
+        # Running as a compiled binary. Use the version-independent Homebrew
+        # path so the plist keeps working after `brew upgrade`/`cleanup`.
+        cli_dir = _stable_brew_path(Path(sys.executable)).parent
         daemon_bin = cli_dir / "com.rjmorales.6ix9ine.daemon"
         if not daemon_bin.exists():
             import shutil

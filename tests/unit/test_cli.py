@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import plistlib
+import shutil
 from types import SimpleNamespace
 
 import pytest
@@ -761,3 +762,147 @@ def test_main_hook_release_is_silent_and_exits_zero(monkeypatch, capsys):
     out = capsys.readouterr()
     assert exit_code == shared.EXIT_OK
     assert out.out == ""
+
+
+# --- brew-upgrade resilience: stable opt path + hook self-heal ---
+
+
+@pytest.fixture(autouse=True)
+def _never_spawn_real_daemon_start(monkeypatch):
+    """No test may launch a real `daemon-start` (it would rewrite the real LaunchAgent)."""
+    monkeypatch.setattr(cli, "_spawn_daemon_start", lambda: (_ for _ in ()).throw(
+        AssertionError("test spawned a real daemon-start")
+    ))
+
+
+def _brew_layout(tmp_path, version="1.0.7"):
+    cellar_bin = tmp_path / "Cellar" / "staywoke" / version / "bin"
+    cellar_bin.mkdir(parents=True)
+    (cellar_bin / "staywoke").touch()
+    (cellar_bin / "com.rjmorales.6ix9ine.daemon").touch()
+    (tmp_path / "opt").mkdir(exist_ok=True)
+    link = tmp_path / "opt" / "staywoke"
+    link.unlink(missing_ok=True)
+    link.symlink_to(tmp_path / "Cellar" / "staywoke" / version)
+    return cellar_bin
+
+
+def test_stable_brew_path_maps_cellar_to_opt(tmp_path):
+    cellar_bin = _brew_layout(tmp_path)
+    assert cli._stable_brew_path(cellar_bin / "staywoke") == tmp_path / "opt" / "staywoke" / "bin" / "staywoke"
+
+
+def test_stable_brew_path_leaves_non_cellar_paths_alone(tmp_path):
+    plain = tmp_path / "bin" / "staywoke"
+    plain.parent.mkdir()
+    plain.touch()
+    assert cli._stable_brew_path(plain) == plain
+
+
+def test_stable_brew_path_keeps_cellar_path_when_opt_link_missing(tmp_path):
+    cellar_bin = _brew_layout(tmp_path)
+    (tmp_path / "opt" / "staywoke").unlink()
+    assert cli._stable_brew_path(cellar_bin / "staywoke") == cellar_bin / "staywoke"
+
+
+def test_stable_brew_path_ignores_too_short_cellar_path(tmp_path):
+    short = tmp_path / "Cellar" / "staywoke"
+    short.mkdir(parents=True)
+    assert cli._stable_brew_path(short) == short
+
+
+def test_frozen_daemon_launch_config_uses_version_independent_path(tmp_path, monkeypatch):
+    cellar_bin = _brew_layout(tmp_path)
+    monkeypatch.setattr(cli.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(cli.sys, "executable", str(cellar_bin / "staywoke"))
+    monkeypatch.setenv("SIXNINE_STATE_DIR", str(tmp_path / "state"))
+
+    program_arguments, _ = cli._daemon_launch_config()
+
+    assert program_arguments == [str(tmp_path / "opt" / "staywoke" / "bin" / "com.rjmorales.6ix9ine.daemon")]
+    assert "1.0.7" not in program_arguments[0]
+
+
+def test_daemon_plist_survives_brew_upgrade_unchanged(isolated_daemon_plist, tmp_path, monkeypatch):
+    cellar_bin = _brew_layout(tmp_path, "1.0.7")
+    monkeypatch.setattr(cli.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(cli.sys, "executable", str(cellar_bin / "staywoke"))
+    before = cli._render_daemon_plist(*cli._daemon_launch_config())
+
+    # brew upgrade: new Cellar dir, opt link repointed, old version removed.
+    new_bin = _brew_layout(tmp_path, "1.0.8")
+    shutil.rmtree(tmp_path / "Cellar" / "staywoke" / "1.0.7")
+    monkeypatch.setattr(cli.sys, "executable", str(new_bin / "staywoke"))
+    after = cli._render_daemon_plist(*cli._daemon_launch_config())
+
+    assert before == after
+
+
+def test_hook_acquire_starts_daemon_when_it_is_not_running(monkeypatch):
+    spawned = []
+    monkeypatch.setattr(cli, "_spawn_daemon_start", lambda: spawned.append(1))
+
+    def down(sock, payload):
+        raise ConnectionError("daemon not running")
+
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1", "prompt": "hi"}))
+    rc = cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire"), send_request=down)
+
+    assert rc == shared.EXIT_OK
+    assert spawned == [1]
+
+
+def test_hook_acquire_does_not_start_daemon_when_reachable(monkeypatch):
+    spawned = []
+    monkeypatch.setattr(cli, "_spawn_daemon_start", lambda: spawned.append(1))
+
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1", "prompt": "hi"}))
+    rc = cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire"), send_request=lambda s, p: {"ok": True})
+
+    assert rc == shared.EXIT_OK
+    assert spawned == []
+
+
+def test_hook_acquire_exits_zero_even_if_daemon_start_cannot_spawn(monkeypatch):
+    def cannot_spawn():
+        raise OSError("no such file")
+
+    monkeypatch.setattr(cli, "_spawn_daemon_start", cannot_spawn)
+
+    def down(sock, payload):
+        raise ConnectionError("daemon not running")
+
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1", "prompt": "hi"}))
+    rc = cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire"), send_request=down)
+    assert rc == shared.EXIT_OK
+
+
+def test_codex_hook_acquire_also_starts_daemon_when_down(monkeypatch):
+    spawned = []
+    monkeypatch.setattr(cli, "_spawn_daemon_start", lambda: spawned.append(1))
+
+    def down(sock, payload):
+        raise ConnectionError("daemon not running")
+
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1"}))
+    cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire", tool="codex"), send_request=down)
+    assert spawned == [1]
+
+
+def test_spawn_daemon_start_runs_detached_daemon_start(monkeypatch):
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"], captured["kwargs"] = cmd, kwargs
+
+    monkeypatch.undo()  # drop the autouse guard for this one test
+    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(cli.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(cli.sys, "executable", "/opt/homebrew/opt/staywoke/bin/staywoke")
+
+    cli._spawn_daemon_start()
+
+    assert captured["cmd"] == ["/opt/homebrew/opt/staywoke/bin/staywoke", "daemon-start"]
+    assert captured["kwargs"]["start_new_session"] is True
+    assert captured["kwargs"]["stdin"] == cli.subprocess.DEVNULL
+    assert captured["kwargs"]["stdout"] == cli.subprocess.DEVNULL
