@@ -608,4 +608,10 @@ fail open, nothing reported the problem.
   finds it unreachable. Installs still carrying an old plist self-heal on the
   next prompt after upgrading.
 
+The self-heal is rate-limited to one attempt per 60 seconds, and it does not run
+after a deliberate `staywoke daemon-stop` (a marker in the state directory, cleared
+by `daemon-start`). The detached child sets `PYINSTALLER_RESET_ENVIRONMENT=1`;
+without it a onefile binary's child reuses the parent's unpacked temp directory,
+which is deleted as soon as the hook exits, and dies before doing anything.
+
 Manual recovery on an affected install: `staywoke daemon-start`.

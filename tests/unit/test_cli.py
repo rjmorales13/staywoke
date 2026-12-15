@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import plistlib
 import shutil
 from types import SimpleNamespace
@@ -767,14 +768,6 @@ def test_main_hook_release_is_silent_and_exits_zero(monkeypatch, capsys):
 # --- brew-upgrade resilience: stable opt path + hook self-heal ---
 
 
-@pytest.fixture(autouse=True)
-def _never_spawn_real_daemon_start(monkeypatch):
-    """No test may launch a real `daemon-start` (it would rewrite the real LaunchAgent)."""
-    monkeypatch.setattr(cli, "_spawn_daemon_start", lambda: (_ for _ in ()).throw(
-        AssertionError("test spawned a real daemon-start")
-    ))
-
-
 def _brew_layout(tmp_path, version="1.0.7"):
     cellar_bin = tmp_path / "Cellar" / "staywoke" / version / "bin"
     cellar_bin.mkdir(parents=True)
@@ -889,20 +882,89 @@ def test_codex_hook_acquire_also_starts_daemon_when_down(monkeypatch):
     assert spawned == [1]
 
 
-def test_spawn_daemon_start_runs_detached_daemon_start(monkeypatch):
+def _real_spawn(monkeypatch):
+    """The conftest guard replaces cli._spawn_daemon_start; fetch the real one."""
+    return cli._real_spawn_daemon_start
+
+
+def test_spawn_daemon_start_runs_detached_daemon_start_frozen(monkeypatch):
     captured = {}
-
-    def fake_popen(cmd, **kwargs):
-        captured["cmd"], captured["kwargs"] = cmd, kwargs
-
-    monkeypatch.undo()  # drop the autouse guard for this one test
-    monkeypatch.setattr(cli.subprocess, "Popen", fake_popen)
+    real_spawn = _real_spawn(monkeypatch)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: captured.update(cmd=cmd, kwargs=kw))
     monkeypatch.setattr(cli.sys, "frozen", True, raising=False)
     monkeypatch.setattr(cli.sys, "executable", "/opt/homebrew/opt/staywoke/bin/staywoke")
 
-    cli._spawn_daemon_start()
+    real_spawn()
 
     assert captured["cmd"] == ["/opt/homebrew/opt/staywoke/bin/staywoke", "daemon-start"]
     assert captured["kwargs"]["start_new_session"] is True
     assert captured["kwargs"]["stdin"] == cli.subprocess.DEVNULL
     assert captured["kwargs"]["stdout"] == cli.subprocess.DEVNULL
+    # A onefile child must not reuse the parent's _MEI dir (deleted when the hook exits).
+    assert captured["kwargs"]["env"]["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
+
+
+def test_spawn_daemon_start_runs_cli_script_when_not_frozen(monkeypatch):
+    captured = {}
+    real_spawn = _real_spawn(monkeypatch)
+    monkeypatch.setattr(cli.subprocess, "Popen", lambda cmd, **kw: captured.update(cmd=cmd, kwargs=kw))
+    monkeypatch.delattr(cli.sys, "frozen", raising=False)
+
+    real_spawn()
+
+    assert captured["cmd"][0] == cli.sys.executable
+    assert captured["cmd"][1].endswith("cli.py")
+    assert captured["cmd"][2] == "daemon-start"
+
+
+def _down(sock, payload):
+    raise ConnectionError("daemon not running")
+
+
+def _hook_once(monkeypatch, tool="claude"):
+    _feed_stdin(monkeypatch, json.dumps({"session_id": "s1", "prompt": "hi"}))
+    return cli.cmd_hook_acquire(SimpleNamespace(command="hook-acquire", tool=tool), send_request=_down)
+
+
+def test_self_heal_is_rate_limited_across_hook_calls(monkeypatch):
+    for _ in range(5):
+        assert _hook_once(monkeypatch) == shared.EXIT_OK
+    assert len(cli._spawn_calls) == 1
+
+
+def test_self_heal_retries_after_the_cooldown(monkeypatch):
+    _hook_once(monkeypatch)
+    stamp = shared.state_dir() / cli.HEAL_STAMP_NAME
+    old = stamp.stat().st_mtime - cli.HEAL_COOLDOWN_SECONDS - 1
+    os.utime(stamp, (old, old))
+    _hook_once(monkeypatch)
+    assert len(cli._spawn_calls) == 2
+
+
+def test_self_heal_skipped_after_deliberate_daemon_stop(monkeypatch):
+    def fake_run(cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    cli.cmd_daemon_stop(run=fake_run, send_request=_down, sleep=lambda _d: None)
+    _hook_once(monkeypatch)
+    assert cli._spawn_calls == []
+
+
+def test_daemon_start_clears_the_stopped_by_user_marker(isolated_daemon_plist):
+    def fake_run(cmd, **kw):
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    cli.cmd_daemon_stop(run=fake_run, send_request=_down, sleep=lambda _d: None)
+    assert (shared.state_dir() / cli.STOPPED_MARKER_NAME).exists()
+    cli.cmd_daemon_start(run=fake_run, send_request=_reachable_send_request, sleep=lambda _d: None)
+    assert not (shared.state_dir() / cli.STOPPED_MARKER_NAME).exists()
+
+
+def test_stable_brew_path_uses_the_last_cellar_component(tmp_path):
+    prefix = tmp_path / "Cellar" / "x" / "homebrew"
+    cellar_bin = prefix / "Cellar" / "staywoke" / "1.0.7" / "bin"
+    cellar_bin.mkdir(parents=True)
+    (cellar_bin / "staywoke").touch()
+    (prefix / "opt").mkdir()
+    (prefix / "opt" / "staywoke").symlink_to(prefix / "Cellar" / "staywoke" / "1.0.7")
+    assert cli._stable_brew_path(cellar_bin / "staywoke") == prefix / "opt" / "staywoke" / "bin" / "staywoke"
